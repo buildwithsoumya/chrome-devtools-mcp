@@ -774,6 +774,53 @@ describe('browser', () => {
     });
 
     describe('abandonPendingAttempt', () => {
+      it('lets a fresh call connect while the abandoned connect() is still pending', async () => {
+        const abandonedBrowser = createMockPuppeteerBrowser();
+        const freshBrowser = createMockPuppeteerBrowser();
+        const connectStarted = Promise.withResolvers<void>();
+        const connectDeferred = Promise.withResolvers<Browser>();
+        const abandonedDisconnected = Promise.withResolvers<void>();
+        abandonedBrowser.disconnect.callsFake(async () => {
+          abandonedDisconnected.resolve();
+        });
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .onFirstCall()
+          .callsFake(() => {
+            connectStarted.resolve();
+            return connectDeferred.promise;
+          })
+          .onSecondCall()
+          .resolves(freshBrowser);
+
+        const manager = new BrowserManager(
+          createMockServerConfig({autoConnect: true, channel: 'stable'}),
+        );
+
+        const ensurePromise1 = manager.ensureBrowser();
+        await connectStarted.promise;
+
+        manager.abandonPendingAttempt();
+
+        await assert.rejects(
+          ensurePromise1,
+          /Connection attempt was abandoned before it completed/,
+        );
+        // The first connect() is still pending, like a remote debugging
+        // consent prompt nobody answered, yet the next call must not wait on
+        // it.
+        assert.strictEqual(await manager.ensureBrowser(), freshBrowser);
+        sinon.assert.calledTwice(connectStub);
+
+        connectDeferred.resolve(abandonedBrowser);
+        await abandonedDisconnected.promise;
+
+        assert.strictEqual(await manager.ensureBrowser(), freshBrowser);
+        sinon.assert.calledOnceWithExactly(abandonedBrowser.disconnect);
+        sinon.assert.notCalled(freshBrowser.disconnect);
+        sinon.assert.calledTwice(connectStub);
+      });
+
       it('discards a connect() resolution that arrives after being abandoned, and a fresh call still succeeds', async () => {
         const abandonedBrowser = createMockPuppeteerBrowser();
         const freshBrowser = createMockPuppeteerBrowser();

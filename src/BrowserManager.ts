@@ -24,6 +24,7 @@ import {
   puppeteerLogger,
   redactConnectOptionsForLogging,
 } from './utils/logger.js';
+import {raceWithSignal} from './utils/raceWithSignal.js';
 import {isAllowedUrl} from './utils/url.js';
 
 /**
@@ -96,11 +97,14 @@ export interface BrowserManagerOptions {
 }
 
 /**
- * Identity token for an in-flight connect/launch attempt. Instances carry no
- * data and are never inspected structurally — only ever compared by
- * reference (`!==`) — see BrowserManager#abandonPendingAttempt().
+ * Identity token for an in-flight connect/launch attempt, compared by
+ * reference (`!==`). Its controller is aborted when the attempt is abandoned,
+ * so a caller holding the mutex stops waiting on the connect/launch — see
+ * BrowserManager#abandonPendingAttempt().
  */
-class BrowserAttempt {}
+class BrowserAttempt {
+  readonly controller = new AbortController();
+}
 
 /**
  * Loads Puppeteer and stops it from following symlinks when it reads or
@@ -259,8 +263,16 @@ export class BrowserManager {
       throw new Error('Connection attempt was abandoned before it completed.');
     }
     if (!this.#browser?.connected) {
-      await this.#initBrowser(
-        () => this.#closingCount > 0 || this.#browserAttempt !== attempt,
+      // Stop waiting as soon as the attempt is abandoned, so that #mutex is
+      // released and the next call can start a fresh attempt. A pending
+      // connect/launch cannot be cancelled and may never settle (e.g. an
+      // unanswered remote debugging consent prompt with --autoConnect);
+      // #initBrowser() discards its browser if it resolves later.
+      await raceWithSignal(
+        this.#initBrowser(
+          () => this.#closingCount > 0 || this.#browserAttempt !== attempt,
+        ),
+        attempt.controller.signal,
       );
     }
     if (
@@ -281,10 +293,12 @@ export class BrowserManager {
   /**
    * Signals that whoever was waiting on the in-flight ensureBrowser() call
    * has given up (e.g. a tool-call timeout). There's no way to cancel a
-   * pending connect()/launch(), so this doesn't stop it — it rotates the
-   * token to a fresh value and clears #initPromise, so a late-resolving
-   * attempt gets discarded by #ensureBrowserLocked() instead of silently
-   * installed for a caller who already walked away.
+   * pending connect()/launch(), so this doesn't stop it — it aborts the
+   * attempt, which makes #ensureBrowserLocked() stop waiting and release
+   * #mutex, then rotates the token to a fresh value and clears #initPromise,
+   * so the next call starts a new attempt and a late-resolving one gets
+   * discarded by #initBrowser() instead of silently installed for a caller
+   * who already walked away.
    *
    * Also forgets the cached #browser, if any. This only ever fires from a
    * getContext()-level timeout, which covers both ensureBrowser() and the
@@ -296,20 +310,45 @@ export class BrowserManager {
    * makes the next ensureBrowser() reconnect.
    */
   abandonPendingAttempt(): void {
+    const abandoned = this.#browserAttempt;
     this.#browserAttempt = new BrowserAttempt();
+    abandoned.controller.abort(
+      new Error('Connection attempt was abandoned before it completed.'),
+    );
     this.#initPromise = undefined;
     this.#forgetCurrentBrowser();
   }
 
-  async #initBrowser(isAborted: () => boolean): Promise<Browser> {
-    if (
+  /**
+   * Connects or launches and installs the browser as #browser, unless the
+   * attempt was closed or abandoned in the meantime. In that case the caller
+   * may no longer hold #mutex, so the browser is torn down here instead of
+   * being installed over a newer attempt's.
+   */
+  async #initBrowser(isAborted: () => boolean): Promise<void> {
+    const mode =
       this.#config.resolved.browserUrl ||
       this.#config.resolved.wsEndpoint ||
       this.#config.resolved.autoConnect
-    ) {
-      return await this.#connect(isAborted);
+        ? 'connected'
+        : 'launched';
+    const browser =
+      mode === 'connected'
+        ? await this.#connect(isAborted)
+        : await this.#launch();
+    if (isAborted()) {
+      if (mode === 'launched') {
+        await this.#closeLaunchedBrowser(browser);
+      } else {
+        await browser.disconnect().catch(err => {
+          logger?.('Failed to disconnect from discarded browser', err);
+        });
+      }
+      return;
     }
-    return await this.#launch();
+    this.#browserMode = mode;
+    this.#browser = browser;
+    browser.once('disconnected', () => this.#evictIfCurrent(browser));
   }
 
   async #launch(): Promise<Browser> {
@@ -414,11 +453,7 @@ export class BrowserManager {
           contentHeight: viewport.height,
         });
       }
-      this.#browserMode = 'launched';
-      this.#browser = browser;
-      const launched = browser;
-      launched.once('disconnected', () => this.#evictIfCurrent(launched));
-      return launched;
+      return browser;
     } catch (error) {
       await browser?.close().catch(() => {
         // Best-effort cleanup if post-launch setup failed.
@@ -556,9 +591,6 @@ export class BrowserManager {
         isAborted,
       );
       logger?.('Connected Puppeteer');
-      this.#browserMode = 'connected';
-      this.#browser = connected;
-      connected.once('disconnected', () => this.#evictIfCurrent(connected));
       return connected;
     } catch (err) {
       const permissionError = devToolsActivePortPermissionError(err);
